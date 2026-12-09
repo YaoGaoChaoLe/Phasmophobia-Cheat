@@ -1,0 +1,209 @@
+﻿<#
+.SYNOPSIS
+    按 进程ID + 模块+偏移 + 字节集 写入目标进程内存。返回中文文本结果（ANSI 编码）。
+    遇到权限不足时，自动以管理员权限重启自身重试一次（UAC 提权）。
+.NOTES
+    兼容 Windows PowerShell 5.1 / PowerShell 7。
+    输出为系统 ANSI 代码页编码（中文 Windows 为 GBK/936），直接写字节流到 stdout。
+    脚本文件自身以 UTF-8 带 BOM 保存（5.1 读取含中文的 .ps1 必须有 BOM）。
+
+    调用示例（cmd）：
+        C:\Windows\Sysnative\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{{运行目录}}\Write-MemBytes.ps1" {{进程ID}} "{{模块+偏移}}" "{{写入字节集}}"
+
+    返回中文结果：
+        写入成功
+        参数错误（PID非数字 / 偏移格式不对 / 字节集为空）
+        进程ID不存在
+        模块不存在
+        打开进程失败（权限不足，需以管理员运行）
+        地址不可写
+        写入失败
+        字节集解析失败
+        未知异常
+#>
+param(
+    [Parameter(Mandatory=$true, Position=0)][string]$ProcessID,
+    [Parameter(Mandatory=$true, Position=1)][string]$ModuleOffset,
+    [Parameter(Mandatory=$true, Position=2)][AllowEmptyString()][string]$Bytes,
+    [Parameter(Position=3)][string]$ResultFile = '',
+    [switch]$Elevated
+)
+
+$ErrorActionPreference = 'Stop'
+
+$AnsiEnc = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
+
+function Out-Code([string]$c) {
+    if ($ResultFile -ne '') {
+        try { [IO.File]::WriteAllText($ResultFile, $c, $AnsiEnc) } catch { }
+    }
+    try {
+        $b = $AnsiEnc.GetBytes($c)
+        $s = [Console]::OpenStandardOutput()
+        $s.Write($b, 0, $b.Length)
+        $s.Flush()
+    } catch { }
+}
+
+function Invoke-Write {
+    $pidInt = 0
+    if (-not [int]::TryParse($ProcessID.Trim(), [ref]$pidInt) -or $pidInt -le 0) {
+        return "参数错误（PID非数字 / 偏移格式不对 / 字节集为空）"
+    }
+
+    $mo = $ModuleOffset.Trim()
+    $idx = $mo.LastIndexOf('+')
+    if ($idx -lt 1 -or $idx -ge ($mo.Length - 1)) {
+        return "参数错误（PID非数字 / 偏移格式不对 / 字节集为空）"
+    }
+    $modName = $mo.Substring(0, $idx).Trim()
+    $offStr  = $mo.Substring($idx + 1).Trim()
+    if ($offStr.StartsWith('0x') -or $offStr.StartsWith('0X')) { $offStr = $offStr.Substring(2) }
+    if ($offStr -notmatch '^[0-9A-Fa-f]+$') {
+        return "参数错误（PID非数字 / 偏移格式不对 / 字节集为空）"
+    }
+    $offset = [Convert]::ToInt64($offStr, 16)
+
+    $parts = @($Bytes -split '[\s,]+' | Where-Object { $_ -ne '' })
+    if ($parts.Count -eq 0) {
+        return "参数错误（PID非数字 / 偏移格式不对 / 字节集为空）"
+    }
+    $buf = New-Object 'byte[]' $parts.Count
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $p = $parts[$i]
+        if ($p.StartsWith('0x') -or $p.StartsWith('0X')) { $p = $p.Substring(2) }
+        if ($p -notmatch '^[0-9A-Fa-f]{1,2}$') { return "字节集解析失败" }
+        $buf[$i] = [Convert]::ToByte($p, 16)
+    }
+
+    $proc = $null
+    try { $proc = Get-Process -Id $pidInt -ErrorAction Stop } catch { }
+    if ($null -eq $proc) { return "进程ID不存在" }
+
+    if (-not ('MemWriter' -as [type])) {
+        $src = @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+
+public static class MemWriter
+{
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool WriteProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, IntPtr nSize, out IntPtr lpNumberOfBytesWritten);
+
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool VirtualProtectEx(IntPtr hProcess, IntPtr lpAddress, IntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
+
+    [DllImport("psapi.dll", SetLastError=true)]
+    public static extern bool EnumProcessModulesEx(IntPtr hProcess, IntPtr[] lphModule, int cb, out int lpcbNeeded, uint dwFilterFlag);
+
+    [DllImport("psapi.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern uint GetModuleBaseName(IntPtr hProcess, IntPtr hModule, StringBuilder lpBaseName, int nSize);
+
+    public const uint PROCESS_VM_WRITE = 0x0020;
+    public const uint PROCESS_VM_OPERATION = 0x0008;
+    public const uint PROCESS_QUERY_INFORMATION = 0x0400;
+    public const uint PROCESS_VM_READ = 0x0010;
+    public const uint LIST_MODULES_ALL = 0x03;
+
+    public static long GetModuleBase(int pid, string moduleName, out int errCode)
+    {
+        errCode = 0;
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
+        if (hProc == IntPtr.Zero) { errCode = 1004; return 0; }
+        try {
+            IntPtr[] mods = new IntPtr[4096];
+            int needed;
+            if (!EnumProcessModulesEx(hProc, mods, mods.Length * IntPtr.Size, out needed, LIST_MODULES_ALL)) { errCode = 1004; return 0; }
+            int count = needed / IntPtr.Size;
+            if (count > mods.Length) count = mods.Length;
+            for (int i = 0; i < count; i++) {
+                StringBuilder sb = new StringBuilder(260);
+                if (GetModuleBaseName(hProc, mods[i], sb, sb.Capacity) > 0) {
+                    if (string.Equals(sb.ToString(), moduleName, StringComparison.OrdinalIgnoreCase))
+                        return mods[i].ToInt64();
+                }
+            }
+            errCode = 1003;
+            return 0;
+        } finally { CloseHandle(hProc); }
+    }
+
+    public static bool WriteBytes(int pid, long address, byte[] data, out int errCode)
+    {
+        errCode = 0;
+        IntPtr hProc = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, false, pid);
+        if (hProc == IntPtr.Zero) { errCode = 1004; return false; }
+        try {
+            uint oldProtect;
+            if (!VirtualProtectEx(hProc, (IntPtr)address, (IntPtr)data.Length, 0x40, out oldProtect)) {
+                if (!VirtualProtectEx(hProc, (IntPtr)address, (IntPtr)data.Length, 0x04, out oldProtect)) { errCode = 1005; return false; }
+            }
+            IntPtr written;
+            bool ok = WriteProcessMemory(hProc, (IntPtr)address, data, (IntPtr)data.Length, out written);
+            uint tmp;
+            VirtualProtectEx(hProc, (IntPtr)address, (IntPtr)data.Length, oldProtect, out tmp);
+            if (!ok) { errCode = 1006; return false; }
+            if (written.ToInt64() != (long)data.Length) { errCode = 1006; return false; }
+            return true;
+        } finally { CloseHandle(hProc); }
+    }
+}
+"@
+        Add-Type -TypeDefinition $src -Language CSharp -ErrorAction Stop
+    }
+
+    $errCode = 0
+    $modBase = [MemWriter]::GetModuleBase($pidInt, $modName, [ref]$errCode)
+    if ($errCode -eq 1004) { return "打开进程失败（权限不足，需以管理员运行）" }
+    if ($errCode -ne 0)   { return "模块不存在" }
+    if ($modBase -eq 0)   { return "模块不存在" }
+
+    $errCode = 0
+    $ok = [MemWriter]::WriteBytes($pidInt, ($modBase + $offset), $buf, [ref]$errCode)
+    if (-not $ok) {
+        switch ($errCode) {
+            1004 { return "打开进程失败（权限不足，需以管理员运行）" }
+            1005 { return "地址不可写" }
+            1006 { return "写入失败" }
+            default { return "写入失败" }
+        }
+    }
+    return "写入成功"
+}
+
+$result = $null
+try { $result = Invoke-Write } catch { $result = "未知异常" }
+
+$permMsg = "打开进程失败（权限不足，需以管理员运行）"
+if ($result -eq $permMsg -and -not $Elevated) {
+    $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "wmb_" + [Guid]::NewGuid().ToString('N') + ".txt")
+    $exePath = (Get-Process -Id $PID).Path
+    if (-not $exePath) { $exePath = 'powershell.exe' }
+    $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" `"$ProcessID`" `"$ModuleOffset`" `"$Bytes`" -ResultFile `"$tmp`" -Elevated"
+
+    $ok = $false
+    try {
+        Start-Process -FilePath $exePath -Verb RunAs -ArgumentList $argLine -WindowStyle Hidden -Wait -ErrorAction Stop
+        $ok = $true
+    } catch {
+        $ok = $false
+    }
+
+    if ($ok -and (Test-Path -LiteralPath $tmp)) {
+        $r = ''
+        try { $r = [IO.File]::ReadAllText($tmp, $AnsiEnc) } catch { }
+        if ($r -ne '') { $result = $r } else { $result = $permMsg }
+    } else {
+        $result = $permMsg
+    }
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+Out-Code $result
