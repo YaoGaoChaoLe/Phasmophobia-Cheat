@@ -2,13 +2,13 @@
 恐鬼症 Phasmophobia 个人自用辅助 | Steam平台
 
 # 功能
-1. 无限体力 - 疾跑时不会虚，可以一直跑动。
+1. 【无限体力】疾跑时不会虚，可以一直跑动。
 
 `是的，就一个功能，没了。`
 
 # 使用方法
 
-下载文件：[发行版本](https://github.com/YaoGaoChaoLe/Phasmophobia-Cheat/releases)
+下载文件：[下载](https://github.com/YaoGaoChaoLe/Phasmophobia-Cheat/releases)
 
 从压缩包中解压文件
 
