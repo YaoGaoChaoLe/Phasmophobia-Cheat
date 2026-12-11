@@ -6,15 +6,20 @@
 
 `是的，就这俩功能，没了。`
 
+<img width="390" height="194" alt="QQ_2026-12-11_11-49-10" src="https://github.com/user-attachments/assets/40f9ceda-554a-41c7-b343-7f72241fc63b" />
+
+---
+
 # 使用方法
 
-下载文件：[下载](https://github.com/YaoGaoChaoLe/Phasmophobia-Cheat/releases)
+1. 下载文件：[下载](https://github.com/YaoGaoChaoLe/Phasmophobia-Cheat/releases)
+2. 从压缩包中解压文件
+3. 启用恐鬼症游戏、右键 exe 程序，以管理员身份运行即可。
 
-从压缩包中解压文件
-
-启用恐鬼症游戏、右键 exe 程序，以管理员身份运行即可。
-
-`确保有互联网连接，因为本程序需要从 本仓库 获取游戏数据。`
+```
+确保有互联网连接，因为本程序需要从 本仓库 获取游戏数据。
+软件不会自动更新，你可以主动回到这里看看我有没有搞新版本:）
+```
 
 ---
 
@@ -24,6 +29,4 @@
 
 由 易语言 编写，可能会被 360 等安全软件误报病毒，请添加信任。
 
----
 
-<img width="990" height="564" alt="QQ_2026-12-11_11-49-10" src="https://github.com/user-attachments/assets/40f9ceda-554a-41c7-b343-7f72241fc63b" />
