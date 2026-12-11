@@ -75,7 +75,11 @@
         "Comment": "{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}",
         "IsPublic": false
     },
-    "图片_修改内存_主文件": {
+    "资源_修改存档_主文件": {
+        "Comment": "ps1",
+        "IsPublic": false
+    },
+    "资源_修改内存_主文件": {
         "Comment": "ps1",
         "IsPublic": false
     }

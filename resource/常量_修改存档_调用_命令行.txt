@@ -1,0 +1,1 @@
+powershell -ExecutionPolicy Bypass -File "{{运行路径}}\Phasmophobia-Save-Edit.ps1" {{转生等级}} {{玩家等级}} {{金币}}

@@ -1,0 +1,333 @@
+﻿<#
+CMD：
+    powershell -ExecutionPolicy Bypass -File "{{运行路径}}\Phasmophobia-Save-Edit.ps1" {{转生等级}} {{玩家等级}} {{金币}}
+        转生等级，范围 0-3999。传 keep 或 -1 表示不修改。
+        玩家等级，范围 1-9999。传 keep 或 -1 表示不修改。
+        金币，范围 0-999999999。传 keep 或 -1 表示不修改。
+
+    说明：
+    1. 运行结果会写入脚本同目录的 Phasmophobia-Save-Edit_output.txt。
+    2. 脚本不生成任何备份文件/明文文件。
+    3. 每次运行开始时自动清理历史遗留的备份与临时文件。
+#>
+param(
+    [Parameter(Position = 0, HelpMessage = '转生等级 0-3999；keep 或 -1 表示不改')]
+    [string]$Prestige = 'keep',
+
+    [Parameter(Position = 1, HelpMessage = '玩家等级 1-9999；keep 或 -1 表示不改')]
+    [string]$Level = 'keep',
+
+    [Parameter(Position = 2, HelpMessage = '金币 0-999999999；keep 或 -1 表示不改')]
+    [string]$Gold = 'keep',
+
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+
+# ==================== 日志设施（控制台 + 脚本同目录 txt） ====================
+$Script:ScriptDir = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Script:ScriptDir)) {
+    try { $Script:ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition } catch { $Script:ScriptDir = $null }
+}
+if ([string]::IsNullOrWhiteSpace($Script:ScriptDir)) { $Script:ScriptDir = (Get-Location).Path }
+
+$Script:LogFile = Join-Path $Script:ScriptDir 'Phasmophobia-Save-Edit_output.txt'
+$Script:LogEnc  = [Text.UTF8Encoding]::new($false)
+
+try {
+    $head = '===== 运行时间: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ====='
+    [IO.File]::WriteAllText($Script:LogFile, $head + "`r`n", $Script:LogEnc)
+} catch { }
+
+function Write-Log {
+    param(
+        [Parameter(Position = 0)][string]$Message = '',
+        [string]$ForegroundColor
+    )
+    if ($ForegroundColor) { Write-Host $Message -ForegroundColor $ForegroundColor }
+    else { Write-Host $Message }
+    if ($Script:LogFile) {
+        try { [IO.File]::AppendAllText($Script:LogFile, $Message + "`r`n", $Script:LogEnc) } catch { }
+    }
+}
+
+trap {
+    $m = 'ERROR: ' + $_.Exception.Message
+    if ($Script:LogFile) {
+        try { [IO.File]::AppendAllText($Script:LogFile, $m + "`r`n", $Script:LogEnc) } catch { }
+    }
+    Write-Host $m -ForegroundColor Red
+    exit 1
+}
+
+# ==================== 常量 ====================
+$SaveKeyBytes = [Text.Encoding]::ASCII.GetBytes('t36gref9u84y7f43g')
+$Pbkdf2Iter   = 100
+$AesBlockSize = 16
+
+# ==================== 存档目录 ====================
+function Get-SaveDir {
+    $u = $env:USERPROFILE
+    if ([string]::IsNullOrEmpty($u)) { $u = $env:HOMEDRIVE + $env:HOMEPATH }
+    Join-Path $u 'AppData\LocalLow\Kinetic Games\Phasmophobia'
+}
+
+# ==================== ES3 解密 ====================
+function ConvertFrom-Es3 {
+    param([byte[]]$EncData)
+    if ($null -eq $EncData -or $EncData.Length -lt 32) {
+        throw '加密数据过短，可能不是有效的 Phasmophobia 存档文件。'
+    }
+    $salt = New-Object byte[] $AesBlockSize
+    [Array]::Copy($EncData, 0, $salt, 0, $AesBlockSize)
+
+    $cipherLen = $EncData.Length - $AesBlockSize
+    if ($cipherLen % $AesBlockSize -ne 0) {
+        throw "密文长度 ($cipherLen) 不是 AES 块大小 ($AesBlockSize) 的整数倍。"
+    }
+    $cipher = New-Object byte[] $cipherLen
+    [Array]::Copy($EncData, $AesBlockSize, $cipher, 0, $cipherLen)
+
+    $kdf = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($SaveKeyBytes, $salt, $Pbkdf2Iter)
+    try { $derivedKey = $kdf.GetBytes($AesBlockSize) } finally { $kdf.Dispose() }
+
+    $aes = [System.Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Mode    = [System.Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [System.Security.Cryptography.PaddingMode]::None
+        $dec = $aes.CreateDecryptor($derivedKey, $salt)
+        $plain = $dec.TransformFinalBlock($cipher, 0, $cipher.Length)
+    } finally { $aes.Dispose() }
+
+    $padLen = [int]$plain[$plain.Length - 1]
+    if ($padLen -lt 1 -or $padLen -gt $AesBlockSize) { throw "PKCS7 填充字节无效: $padLen" }
+    if ($padLen -gt $plain.Length) { throw 'PKCS7 填充长度大于数据长度。' }
+
+    $outLen = $plain.Length - $padLen
+    $result = New-Object byte[] $outLen
+    [Array]::Copy($plain, 0, $result, 0, $outLen)
+    return ,$result
+}
+# ==================== ES3 加密 ====================
+function ConvertTo-Es3 {
+    param([byte[]]$PlainData)
+    $iv = New-Object byte[] $AesBlockSize
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($iv) } finally { $rng.Dispose() }
+
+    $padLen = $AesBlockSize - ($PlainData.Length % $AesBlockSize)
+    $padded = New-Object byte[] ($PlainData.Length + $padLen)
+    [Array]::Copy($PlainData, 0, $padded, 0, $PlainData.Length)
+    for ($i = $PlainData.Length; $i -lt $padded.Length; $i++) { $padded[$i] = [byte]$padLen }
+
+    $kdf = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($SaveKeyBytes, $iv, $Pbkdf2Iter)
+    try { $derivedKey = $kdf.GetBytes($AesBlockSize) } finally { $kdf.Dispose() }
+
+    $aes = [System.Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Mode    = [System.Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [System.Security.Cryptography.PaddingMode]::None
+        $enc = $aes.CreateEncryptor($derivedKey, $iv)
+        $ct  = $enc.TransformFinalBlock($padded, 0, $padded.Length)
+    } finally { $aes.Dispose() }
+
+    $result = New-Object byte[] ($AesBlockSize + $ct.Length)
+    [Array]::Copy($iv, 0, $result, 0, $AesBlockSize)
+    [Array]::Copy($ct, 0, $result, $AesBlockSize, $ct.Length)
+    return ,$result
+}
+
+# ==================== 字节 <-> 文本（ISO-8859-1，任意字节可无损往返） ====================
+$Script:Latin1 = [Text.Encoding]::GetEncoding(28591)
+
+function ConvertTo-SaveText   { param([byte[]]$Bytes) $Script:Latin1.GetString($Bytes) }
+function ConvertFrom-SaveText { param([string]$Text) $Script:Latin1.GetBytes($Text) }
+
+# ==================== ES3 字段读写（只改 value 数字，其余全部原样保留） ====================
+function Get-FieldPattern {
+    param([string]$Field)
+    '("' + [regex]::Escape($Field) + '"\s*:\s*\{[^{}]*?"value"\s*:\s*)(-?\d+)'
+}
+
+function Get-SaveFieldValue {
+    param([string]$Text, [string]$Field)
+    $ms = [regex]::Matches($Text, (Get-FieldPattern $Field))
+    if ($ms.Count -eq 0) { throw "存档中未找到字段 '$Field'。" }
+    if ($ms.Count -gt 1) { throw "字段 '$Field' 在存档中出现 $($ms.Count) 次，为避免误改已中止。" }
+    return [long]$ms[0].Groups[2].Value
+}
+
+function Set-SaveFieldValue {
+    param([string]$Text, [string]$Field, [long]$Value)
+    $ms = [regex]::Matches($Text, (Get-FieldPattern $Field))
+    if ($ms.Count -eq 0) { throw "存档中未找到字段 '$Field'。" }
+    if ($ms.Count -gt 1) { throw "字段 '$Field' 在存档中出现 $($ms.Count) 次，为避免误改已中止。" }
+    $g = $ms[0].Groups[2]
+    $num = $Value.ToString([Globalization.CultureInfo]::InvariantCulture)
+    return $Text.Remove($g.Index, $g.Length).Insert($g.Index, $num)
+}
+
+# ==================== 结构签名（验证只改了目标数字） ====================
+function Get-StructuralSignature {
+    param([string]$Text, [string[]]$Fields)
+    $s = $Text
+    foreach ($f in $Fields) {
+        $pat = '("' + [regex]::Escape($f) + '"\s*:\s*\{[^{}]*?"value"\s*:\s*)(-?\d+)'
+        $s = [regex]::Replace($s, $pat, { param($m) $m.Groups[1].Value + '#NUM#' })
+    }
+    return $s
+}
+
+# ==================== 目标值解析 + 范围校验 ====================
+function Resolve-TargetValue {
+    param([string]$Raw, [string]$Name, [long]$Min, [long]$Max)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+    $t = $Raw.Trim()
+    if ($t -ieq 'keep' -or $t -eq '-1') { return $null }
+    [long]$v = 0
+    if (-not [long]::TryParse($t, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) {
+        throw "$Name 的值 '$Raw' 不是合法整数（允许：整数 / keep / -1）。"
+    }
+    if ($v -lt $Min -or $v -gt $Max) { throw "$Name = $v 超出允许范围 $Min ~ $Max。" }
+    return $v
+}
+
+function Format-Display {
+    param($v)
+    if ($null -eq $v) { '(keep)' } else { $v.ToString() }
+}
+
+# ==================== 转生字段名自适应 ====================
+function Resolve-PrestigeKey {
+    param([string]$Text)
+    foreach ($k in @('PrestigeIndex', 'Prestige')) {
+        if ([regex]::IsMatch($Text, '"' + [regex]::Escape($k) + '"\s*:')) { return $k }
+    }
+    throw '存档中未找到转生等级字段（已尝试 PrestigeIndex / Prestige）。'
+}
+# ==================== 主流程 ====================
+$saveDir  = Get-SaveDir
+$saveFile = Join-Path $saveDir 'SaveFile.txt'
+
+# 0) 清理历史运行残留（只删本脚本产物，绝不动 SaveFile.txt）
+$cleaned = 0
+try {
+    Get-ChildItem -LiteralPath $saveDir -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'SaveFile_backup.txt' -or $_.Name -like 'SaveFile.txt.bak_*' -or $_.Name -like 'SaveFile.txt.tmp_*' } |
+        ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop; $cleaned++ } catch { }
+        }
+} catch { }
+
+Write-Log '=== 存档修改器 ===' -ForegroundColor Cyan
+Write-Log ("日志文件: {0}" -f $Script:LogFile)
+if ($cleaned -gt 0) { Write-Log ("已清理历史备份/临时文件: {0} 个" -f $cleaned) }
+
+if (-not (Test-Path -LiteralPath $saveFile)) {
+    throw "未找到存档文件：$saveFile`n请先启动游戏并保存一次，或在正确的 Windows 用户下运行。"
+}
+
+# 1) 读出加密存档
+try {
+    $encData = [IO.File]::ReadAllBytes($saveFile)
+} catch {
+    throw "读取存档失败（游戏是否正在运行？）：$($_.Exception.Message)"
+}
+Write-Log ("存档路径: {0}" -f $saveFile)
+Write-Log ("文件大小: {0} 字节" -f $encData.Length)
+
+# 2) 解密
+$plainBytes = ConvertFrom-Es3 -EncData $encData
+$text = ConvertTo-SaveText -Bytes $plainBytes
+Write-Log ("解密成功: {0} 字节明文" -f $plainBytes.Length)
+
+$PrestigeKey = Resolve-PrestigeKey -Text $text
+Write-Log ("转生字段名: {0}" -f $PrestigeKey)
+
+# 3) 读当前值
+$curPrestige = Get-SaveFieldValue -Text $text -Field $PrestigeKey
+$curLevel    = Get-SaveFieldValue -Text $text -Field 'NewLevel'
+$curGold     = Get-SaveFieldValue -Text $text -Field 'PlayersMoney'
+Write-Log '--- 存档当前值 ---' -ForegroundColor Yellow
+Write-Log ("  转生等级 (Prestige)     : {0}" -f $curPrestige)
+Write-Log ("  玩家等级 (NewLevel)     : {0}" -f $curLevel)
+Write-Log ("  金币     (PlayersMoney) : {0}" -f $curGold)
+
+# 4) 解析并校验目标值
+$newPrestige = Resolve-TargetValue -Raw $Prestige -Name '转生等级' -Min 0 -Max 3999
+$newLevel    = Resolve-TargetValue -Raw $Level    -Name '玩家等级' -Min 1 -Max 9999
+$newGold     = Resolve-TargetValue -Raw $Gold     -Name '金币'     -Min 0 -Max 999999999
+
+Write-Log '--- 目标值 ---' -ForegroundColor Yellow
+Write-Log ("  转生等级 : {0}" -f (Format-Display $newPrestige))
+Write-Log ("  玩家等级 : {0}" -f (Format-Display $newLevel))
+Write-Log ("  金币     : {0}" -f (Format-Display $newGold))
+
+if ($null -eq $newPrestige -and $null -eq $newLevel -and $null -eq $newGold) {
+    Write-Log '未指定任何要修改的字段（全部为 keep），退出。' -ForegroundColor Yellow
+    Write-Log 'DONE: NO_CHANGE'
+    exit 0
+}
+
+# 5) 生成新明文
+$newText = $text
+if ($null -ne $newPrestige) { $newText = Set-SaveFieldValue -Text $newText -Field $PrestigeKey     -Value $newPrestige }
+if ($null -ne $newLevel)    { $newText = Set-SaveFieldValue -Text $newText -Field 'NewLevel'       -Value $newLevel }
+if ($null -ne $newGold)     { $newText = Set-SaveFieldValue -Text $newText -Field 'PlayersMoney'   -Value $newGold }
+
+# 验证：除三个目标数字外，其余内容必须完全一致
+$sigFields = @($PrestigeKey, 'NewLevel', 'PlayersMoney')
+if ((Get-StructuralSignature -Text $newText -Fields $sigFields) -ne (Get-StructuralSignature -Text $text -Fields $sigFields)) {
+    throw '内部错误：替换后除目标字段外内容发生变化，已中止，存档未修改。'
+}
+
+# 6) 加密
+$newEnc = ConvertTo-Es3 -PlainData (ConvertFrom-SaveText -Text $newText)
+
+# 7) 回读校验：新密文再解一遍，确认三字段正确
+$verifyText = ConvertTo-SaveText -Bytes (ConvertFrom-Es3 -EncData $newEnc)
+$vPrestige = Get-SaveFieldValue -Text $verifyText -Field $PrestigeKey
+$vLevel    = Get-SaveFieldValue -Text $verifyText -Field 'NewLevel'
+$vGold     = Get-SaveFieldValue -Text $verifyText -Field 'PlayersMoney'
+$expPrestige = if ($null -ne $newPrestige) { $newPrestige } else { $curPrestige }
+$expLevel    = if ($null -ne $newLevel)    { $newLevel }    else { $curLevel }
+$expGold     = if ($null -ne $newGold)     { $newGold }     else { $curGold }
+if ($vPrestige -ne $expPrestige -or $vLevel -ne $expLevel -or $vGold -ne $expGold) {
+    throw "自校验失败：解密回读值与预期不符 (Prestige=$vPrestige, NewLevel=$vLevel, Gold=$vGold)，已中止，存档未修改。"
+}
+if ((Get-StructuralSignature -Text $verifyText -Fields $sigFields) -ne (Get-StructuralSignature -Text $text -Fields $sigFields)) {
+    throw '自校验失败：解密回读明文结构与原始不一致，已中止，存档未修改。'
+}
+Write-Log '加解密自校验通过。' -ForegroundColor Green
+
+if ($DryRun) {
+    Write-Log '-DryRun 已启用：不写入任何文件。' -ForegroundColor Yellow
+    Write-Log 'DONE: DRYRUN_OK'
+    exit 0
+}
+
+# 8) 原子写入：先写临时文件，再整体替换；无论成败都清理临时文件
+$tmp = Join-Path $saveDir ('SaveFile.txt.tmp_' + [Guid]::NewGuid().ToString('N'))
+try {
+    [IO.File]::WriteAllBytes($tmp, $newEnc)
+    Move-Item -LiteralPath $tmp -Destination $saveFile -Force
+} finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+# 9) 最终确认：从磁盘重新读取解密
+$checkBytes = [IO.File]::ReadAllBytes($saveFile)
+$checkText  = ConvertTo-SaveText -Bytes (ConvertFrom-Es3 -EncData $checkBytes)
+$fPrestige  = Get-SaveFieldValue -Text $checkText -Field $PrestigeKey
+$fLevel     = Get-SaveFieldValue -Text $checkText -Field 'NewLevel'
+$fGold      = Get-SaveFieldValue -Text $checkText -Field 'PlayersMoney'
+
+Write-Log '--- 写入完成，磁盘回读确认 ---' -ForegroundColor Green
+Write-Log ("  转生等级 : {0}  (原 {1})" -f $fPrestige, $curPrestige)
+Write-Log ("  玩家等级 : {0}  (原 {1})" -f $fLevel,    $curLevel)
+Write-Log ("  金币     : {0}  (原 {1})" -f $fGold,     $curGold)
+Write-Log '未生成任何备份文件。' -ForegroundColor Cyan
+Write-Log '提示：请确保游戏已完全退出后再启动游戏查看效果。' -ForegroundColor Cyan
+Write-Log 'DONE: SAVE_OK'
+exit 0
