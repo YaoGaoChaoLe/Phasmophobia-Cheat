@@ -23,10 +23,10 @@
 
 ---
 
-数据可能会失效，进而导致游戏辅助功能失效。可以在 [issue](https://github.com/YaoGaoChaoLe/Phasmophobia-Cheat/issues) 提醒我更新数据库。
+游戏更新时，功能会失效。请在 [issue](https://github.com/YaoGaoChaoLe/Phasmophobia-Cheat/issues) 提醒我更新
 
-遵循 MIT 开源协议，请勿在多人游戏中使用。
+遵循 MIT 开源协议，请勿在多人游戏中使用
 
-由 易语言 编写，可能会被 360 等安全软件误报病毒，请添加信任。
+由 E语言 编写，可能会被 360 等安全软件误报病毒，请添加信任
 
 
