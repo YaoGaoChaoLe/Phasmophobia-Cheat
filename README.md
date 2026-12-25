@@ -6,6 +6,8 @@
 
 `是的，就这俩功能，没了。`
 
+---
+
 <img width="500" height="300" alt="QQ_2026-12-11_11-49-10" src="https://github.com/user-attachments/assets/40f9ceda-554a-41c7-b343-7f72241fc63b" />
 
 ---
